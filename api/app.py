@@ -327,13 +327,16 @@ def audio_to_alaw(data):
         raise HTTPException(422, "áudio inválido: sem som")
     if len(pcm) > 32_000 * 60:
         raise HTTPException(413, "mensagem de áudio excede 60 segundos")
+    # nível de entrada no log: "não saiu som" pode ser gravação muda do app
+    x = np.frombuffer(pcm[:len(pcm) // 2 * 2], "<i2").astype(np.float32)
+    print(f"[voz] mensagem de {len(x) / 16000:.1f}s, nível {_dbfs(float(np.sqrt(np.mean(x * x))))} dB", flush=True)
     log = ff([*raw, "-i", "pipe:0", "-af", "volumedetect", "-f", "null", "-"], pcm).stderr.decode("latin1")
     m = re.search(r"mean_volume: (-?[\d.]+) dB", log)
-    # Volume médio alvo -16 dB; o teto de ganho evita amplificar só ruído.
-    gain = max(-12.0, min(18.0, -16.0 - float(m.group(1)))) if m else 0.0
+    # Volume médio alvo -11 dB (o alto-falante é fraco, o limitador segura os picos); o teto de ganho evita amplificar só ruído.
+    gain = max(-12.0, min(24.0, -11.0 - float(m.group(1)))) if m else 0.0
     # Silêncio nas pontas: o amplificador da câmera come o começo e o fim.
     return ff(["-loglevel", "error", *raw, "-i", "pipe:0", "-af",
-               f"volume={gain:.1f}dB,alimiter=limit=0.8:level=false,adelay=200,apad=pad_dur=0.25",
+               f"volume={gain:.1f}dB,alimiter=limit=0.95:level=false,adelay=200,apad=pad_dur=0.25",
                "-ac", "1", "-ar", "8000", "-c:a", "pcm_alaw", "-f", "alaw", "pipe:1"], pcm).stdout
 
 # ======================= ONVIF PTZ =======================
@@ -1547,23 +1550,26 @@ _ALAW = _alaw_table()
 _ALAW_ORD = np.argsort(_ALAW)
 _ALAW_MID = (_ALAW[_ALAW_ORD][1:] + _ALAW[_ALAW_ORD][:-1]) / 2
 
+def _dbfs(rms):         # rms em escala de 16 bits
+    return round(20 * float(np.log10(max(rms, 1) / 32768)))
+
 def alaw_encode(x):     # x em escala de 16 bits
     return _ALAW_ORD[np.searchsorted(_ALAW_MID, x)].astype(np.uint8).tobytes()
 
 class VoiceChain:
     """Filtro de voz + ganho automático, com estado entre quadros."""
-    def __init__(self, low, max_gain):
+    def __init__(self, low, max_gain, target=0.14):
         n = np.arange(255) - 127
         lp = lambda f: 2 * f / 16000 * np.sinc(2 * f / 16000 * n)
         self.h = ((lp(3500) - (lp(low) if low else 0)) * np.hamming(255)).astype(np.float32)
         self.tail = np.zeros(254, np.float32)
-        self.gain, self.max_gain = 1.0, max_gain
+        self.gain, self.max_gain, self.target = 1.0, max_gain, target
     def __call__(self, x):
         x = np.concatenate([self.tail, x]); self.tail = x[-254:]
         x = np.convolve(x, self.h, "valid") / 32768
         rms, g = float(np.sqrt(np.mean(x * x))), self.gain
         if rms > 0.004:                         # só silêncio: não mexe, senão sobe o chiado
-            want = min(max(0.14 / rms, 0.3), self.max_gain)
+            want = min(max(self.target / rms, 0.3), self.max_gain)
             g += (want - g) * (0.5 if want < g else 0.08)
         x = x * np.linspace(self.gain, g, len(x), dtype=np.float32); self.gain = g
         a = np.abs(x)
@@ -1574,6 +1580,7 @@ class Intercom:
     def __init__(self, ws, cam):
         self.ws, self.client = ws, dvr(cam)
         self.queue, self.part, self.last_rx = collections.deque(), b"", 0.0
+        self.played, self.level = 0, 0.0        # quadros do cliente tocados e o rms mais alto
 
     def open(self):
         with _dvr_lock:
@@ -1604,7 +1611,7 @@ class Intercom:
 
     async def to_camera(self):
         """Cadência fixa; sem voz do cliente vai silêncio, e a câmera nunca fica sem quadro."""
-        d, chain, playing = self.client, VoiceChain(200, 8.0), False
+        d, chain, playing = self.client, VoiceChain(200, 12.0, 0.28), False
         silence = np.zeros(IC_FRAME, np.float32)
         due = time.monotonic() - 0.08           # dois quadros de folga na câmera
         alive = time.monotonic()
@@ -1615,6 +1622,9 @@ class Intercom:
                 self.part = b""
             playing = bool(self.queue) and (playing or idle or len(self.queue) >= IC_PREBUF)
             x = np.frombuffer(self.queue.popleft(), "<i2").astype(np.float32) if playing else silence
+            if playing:
+                self.played += 1
+                self.level = max(self.level, float(np.sqrt(np.mean(x * x))))
             frame = alaw_encode(chain(x)[::2])
             d.seq += 1
             await self._send(_raw_pkt(d.sid, d.seq, 1432, TALK_HEAD + frame))
@@ -1698,9 +1708,8 @@ async def intercom(ws: WebSocket, cid: str):
     if ip in _calls or _talks.get(ip):
         return await fail(4409, "a câmera já está em outra chamada")
     _calls.add(ip)
-    t0, end = time.monotonic(), None
+    t0, end, call = time.monotonic(), None, Intercom(ws, cam)
     try:
-        call = Intercom(ws, cam)
         try:
             await asyncio.to_thread(call.open)
             await ws.send_json({"type": "ready", "sample_rate": 16000, "channels": 1,
@@ -1714,7 +1723,9 @@ async def intercom(ws: WebSocket, cid: str):
             await call.close()
     finally:
         _calls.discard(ip)
-        print(f"[interfone] {cid}: {time.monotonic() - t0:.0f}s, fim: {end or 'cliente desligou'}", flush=True)
+        print(f"[interfone] {cid}: {time.monotonic() - t0:.0f}s, "
+              f"voz recebida {call.played * 0.04:.1f}s (pico {_dbfs(call.level)} dB), "
+              f"fim: {end or 'cliente desligou'}", flush=True)
     if end:
         await fail(*end)
 

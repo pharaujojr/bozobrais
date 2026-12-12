@@ -89,6 +89,9 @@ falha com HTTP 403.
 Durante a chamada, `/talk` responde `409`; vídeo, luz e PTZ seguem funcionando. Silencie o som do
 vídeo ao vivo enquanto a chamada estiver aberta, ou ele volta como eco atrasado.
 
+Para conferir de longe se o som saiu, escute por **outra** câmera: a que está falando cancela o próprio
+alto-falante no microfone dela, e por ela parece que nada tocou.
+
 ### Gravações — linha do tempo (preferir estas)
 | Método | Rota | Descrição |
 |---|---|---|
