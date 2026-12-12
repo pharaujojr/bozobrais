@@ -56,6 +56,7 @@ Base = `https://cameras.seudominio.com`. Todos sob `/api` exigem o header, excet
 | `POST` | `/api/cameras/{id}/lamp?state=on` | Liga/desliga a luz branca (`on`/`off`/`smart`) |
 | `GET/POST` | `/api/cameras/{id}/lamp/schedule` | Agenda da luz. Body `{"enable":true,"on":"18:00","off":"05:00"}` |
 | `POST` | `/api/cameras/{id}/talk` | Toca uma mensagem de voz no alto-falante da câmera (áudio bidirecional). Só câmeras com `"talk": true` (ver modelo de dados). Corpo: **o arquivo de áudio bruto**, `Content-Type` do gravador (qualquer formato — o servidor detecta com ffmpeg), **ou** `multipart/form-data` com o campo `audio`. Máx. 5 MB / 60 s. Resposta `{"ok":true,"duration_ms":1000}`. `409` = câmera sem esse recurso. |
+| `WS` | `/api/cameras/{id}/intercom` | Interfone: voz ao vivo nos dois sentidos (ver abaixo). |
 
 `dir` ∈ `up,down,left,right,leftup,rightup,leftdown,rightdown,zoomin,zoomout`. `speed` 0.1–1.0.
 
@@ -66,6 +67,27 @@ var req = http.MultipartRequest('POST', Uri.parse('$base/api/cameras/$id/talk'))
   ..files.add(await http.MultipartFile.fromPath('audio', recordedFilePath));
 await req.send();
 ```
+
+### Interfone (voz ao vivo, full-duplex)
+
+WebSocket em `/api/cameras/{id}/intercom` (`wss://` sob HTTPS), com a mesma autenticação da API.
+Só câmeras com `"talk": true`.
+
+1. O servidor aceita e abre o áudio na câmera. Espere o texto
+   `{"type":"ready","sample_rate":16000,"channels":1,"format":"s16le","frame_ms":40}`.
+2. Nos dois sentidos, mensagens **binárias** com PCM s16le, mono, 16 kHz, 40 ms (1280 bytes).
+   App → servidor: em tempo real; pode parar de enviar (segure para falar), o servidor completa com
+   silêncio. Servidor → app: microfone da câmera, sem parar.
+3. Para desligar, feche o socket.
+
+Em erro, chega `{"type":"error","code":N,"detail":"..."}` e o socket fecha com o mesmo código:
+`4404` câmera inexistente · `4408` limite de 30 min · `4409` câmera ocupada (outra chamada ou mensagem
+de voz) · `4422` sem áudio bidirecional · `4502` falha na câmera. Sem autorização, o handshake
+falha com HTTP 403.
+
+É uma chamada por câmera **física**: os recortes `-top` e `-bottom` dividem o mesmo alto-falante.
+Durante a chamada, `/talk` responde `409`; vídeo, luz e PTZ seguem funcionando. Silencie o som do
+vídeo ao vivo enquanto a chamada estiver aberta, ou ele volta como eco atrasado.
 
 ### Gravações — linha do tempo (preferir estas)
 | Método | Rota | Descrição |

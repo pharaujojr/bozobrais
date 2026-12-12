@@ -162,6 +162,7 @@ sudo systemctl enable --now cam-watchdog.timer
 | GET / POST | `/cameras/{id}/ptz?dir=up` · `/ptz/start` · `/ptz/stop` | PTZ |
 | GET / POST | `/cameras/{id}/lamp?state=on\|off\|smart` · `/lamp/schedule` | Luz e agenda |
 | POST | `/cameras/{id}/talk` | Toca uma mensagem de voz no alto-falante |
+| WS | `/cameras/{id}/intercom` | interfone: voz ao vivo nos dois sentidos (PCM 16 kHz; ver `FLUTTER_APP.md`) |
 | GET | `/cameras/{id}/timeline/days` · `/timeline?date=` · `/playback?t=` · `/frame?t=` | Gravações |
 
 Autenticação: cookie de sessão (site), `X-API-Key`, `?key=`, `Bearer` ou HTTP Basic. Streams: MSE `/ws?src=v_<id>_hd` e HLS `/hls/live_<id>/index.m3u8`.

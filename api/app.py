@@ -18,11 +18,13 @@ O recorte e o redimensionamento acontecem dentro do decodificador (hevc_cuvid),
 então o quadro nunca desce para a CPU: dividir uma câmera multi-sensor em duas
 custa praticamente nada.
 """
+import collections, select
 import os, re, socket, struct, json, hashlib, hmac, secrets, threading, subprocess, time, base64, asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
 import httpx
+import numpy as np
 import websockets
 from fastapi import FastAPI, HTTPException, Request, Response, Query, Body, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
@@ -152,6 +154,10 @@ def _recv(s):
         d += c
     return h, d
 
+TALK_LEAD = 0.16   # segundos de áudio enviados à frente do tempo real
+
+TALK_HEAD = struct.pack('>I', 0x1FA) + bytes((14, 2)) + struct.pack('<H', 320)   # A-law, 8 kHz, 320 bytes
+
 class DVRIP:
     def __init__(self, ip, port=34567, user="admin", pw=""):
         self.ip, self.port, self.user, self.pw = ip, port, user, pw
@@ -181,19 +187,23 @@ class DVRIP:
             "AUX": {"Number": 0, "Status": "On"}, "Channel": 0, "MenuOpts": "Enter",
             "POINT": {"bottom": 0, "left": 0, "right": 0, "top": 0},
             "Pattern": "Start", "Preset": -1, "Step": step, "Tour": 0}}})
+    def talk_pkt(self, action):
+        return _pkt(self.sid, self.seq, 1430, {"Name": "OPTalk", "OPTalk": {
+            "Action": action, "AudioFormat": {"EncodeType": "G711_ALAW"}},
+            "SessionID": "0x%08X" % self.sid})
+    def talk_start(self):
+        claim = self._cmd(1434, {"Name": "OPTalk", "OPTalk": {
+            "Action": "Claim", "AudioFormat": {"EncodeType": "G711_ALAW"}}})
+        if claim.get("Ret") not in (100, 515):
+            raise IOError(f"OPTalk Claim Ret={claim.get('Ret')}")
+        # Sem Nagle: cada quadro de 40 ms tem de sair na hora.
+        self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.seq += 1
+        self.s.sendall(self.talk_pkt("Start"))
     def talk(self, alaw):
         if not alaw:
             return 0
-        audio_format = {"EncodeType": "G711_ALAW"}
-        claim = self._cmd(1434, {"Name": "OPTalk", "OPTalk": {
-            "Action": "Claim", "AudioFormat": audio_format}})
-        if claim.get("Ret") not in (100, 515):
-            raise IOError(f"OPTalk Claim Ret={claim.get('Ret')}")
-        self.seq += 1
-        self.s.sendall(_pkt(self.sid, self.seq, 1430, {"Name": "OPTalk", "OPTalk": {
-            "Action": "Start", "AudioFormat": audio_format},
-            "SessionID": "0x%08X" % self.sid}))
-
+        self.talk_start()
         frame_size = 320  # 40 ms de G.711 A-law mono a 8 kHz
         started = time.monotonic()
         frames = 0
@@ -201,14 +211,26 @@ class DVRIP:
             frame = alaw[offset:offset + frame_size]
             if len(frame) < frame_size:
                 frame += bytes([0xD5]) * (frame_size - len(frame))
-            payload = struct.pack('>I', 0x1FA) + bytes((14, 2)) + struct.pack('<H', frame_size) + frame
             self.seq += 1
-            self.s.sendall(_raw_pkt(self.sid, self.seq, 1432, payload))
+            self.s.sendall(_raw_pkt(self.sid, self.seq, 1432, TALK_HEAD + frame))
             frames += 1
-            delay = started + frames * 0.04 - time.monotonic()
+            self._drain()
+            # TALK_LEAD de folga: um atraso nosso não esvazia o buffer da câmera (picote).
+            delay = started + frames * 0.04 - TALK_LEAD - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
+        # Espera a câmera tocar a folga antes de encerrar, senão corta o fim da frase.
+        time.sleep(TALK_LEAD + 0.1)
+        self.seq += 1
+        self.s.sendall(self.talk_pkt("Stop"))
+        time.sleep(0.1)
+        self._drain()
         return frames
+    def _drain(self):
+        """Descarta o que a câmera mandou. Fechar com dados por ler vira RST."""
+        while select.select([self.s], [], [], 0)[0]:
+            if not self.s.recv(65536):
+                raise IOError("a câmera fechou a conexão de áudio")
 
 # ---- disjuntor de login DVRIP ----------------------------------------------
 # A câmera bloqueia a conta depois de N logins recusados seguidos, e grava esse
@@ -285,16 +307,34 @@ def audio_to_alaw(data):
         raise HTTPException(400, "áudio vazio")
     if len(data) > 5_000_000:
         raise HTTPException(413, "áudio excede 5 MB")
-    p = subprocess.run([
-        "ffmpeg", "-nostdin", "-loglevel", "error", "-i", "pipe:0",
-        "-vn", "-ac", "1", "-ar", "8000", "-acodec", "pcm_alaw",
-        "-f", "alaw", "pipe:1",
-    ], input=data, capture_output=True, timeout=20)
-    if p.returncode != 0 or not p.stdout:
-        raise HTTPException(422, f"áudio inválido: {p.stderr.decode('latin1')[:160]}")
-    if len(p.stdout) > 8_000 * 60:
+    def ff(args, stdin):
+        try:
+            p = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", *args],
+                               input=stdin, capture_output=True, timeout=20)
+        except subprocess.TimeoutExpired:
+            raise HTTPException(422, "áudio inválido: conversão demorou demais")
+        if p.returncode != 0:
+            raise HTTPException(422, f"áudio inválido: {p.stderr.decode('latin1')[-160:]}")
+        return p
+    # Faixa de voz que cabe em 8 kHz, com a dinâmica comprimida: a câmera só aceita
+    # G.711 e o alto-falante é pequeno (grave só distorce, trecho baixo some).
+    raw = ["-f", "s16le", "-ar", "16000", "-ac", "1"]
+    pcm = ff(["-loglevel", "error", "-i", "pipe:0", "-t", "61", "-vn", "-af",
+              "aresample=16000,highpass=f=200,lowpass=f=3400,"
+              "acompressor=threshold=0.06:ratio=3:attack=8:release=180",
+              *raw, "pipe:1"], data).stdout
+    if not pcm:
+        raise HTTPException(422, "áudio inválido: sem som")
+    if len(pcm) > 32_000 * 60:
         raise HTTPException(413, "mensagem de áudio excede 60 segundos")
-    return p.stdout
+    log = ff([*raw, "-i", "pipe:0", "-af", "volumedetect", "-f", "null", "-"], pcm).stderr.decode("latin1")
+    m = re.search(r"mean_volume: (-?[\d.]+) dB", log)
+    # Volume médio alvo -16 dB; o teto de ganho evita amplificar só ruído.
+    gain = max(-12.0, min(18.0, -16.0 - float(m.group(1)))) if m else 0.0
+    # Silêncio nas pontas: o amplificador da câmera come o começo e o fim.
+    return ff(["-loglevel", "error", *raw, "-i", "pipe:0", "-af",
+               f"volume={gain:.1f}dB,alimiter=limit=0.8:level=false,adelay=200,apad=pad_dur=0.25",
+               "-ac", "1", "-ar", "8000", "-c:a", "pcm_alaw", "-f", "alaw", "pipe:1"], pcm).stdout
 
 # ======================= ONVIF PTZ =======================
 # O PTZ desta câmera responde por ONVIF (o DVRIP OPPTZControl é ignorado).
@@ -1467,13 +1507,216 @@ async def talk(cid: str, request: Request):
         audio = await upload.read()
     else:
         audio = await request.body()
-    alaw = audio_to_alaw(audio)
-    try:
+    ip = cam["ip"]
+    if ip in _calls:
+        raise HTTPException(409, "a câmera está em uma chamada de voz")
+    _talks[ip] = _talks.get(ip, 0) + 1
+    def play():
+        alaw = audio_to_alaw(audio)
         with _dvr_lock, dvr(cam) as client:
-            frames = client.talk(alaw)
+            return client.talk(alaw)
+    try:
+        # Em thread: tocar leva o tempo da mensagem, e no event loop isso congelava
+        # o vídeo (HLS e WebSocket) de todo mundo.
+        frames = await asyncio.to_thread(play)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(502, f"falha ao enviar áudio para a câmera: {e}")
+    finally:
+        _talks[ip] -= 1
     return {"ok": True, "duration_ms": frames * 40}
+
+# ---- interfone: voz ao vivo nos dois sentidos ------------------------------
+# Cliente <-> API: PCM s16le mono 16 kHz em mensagens binárias. API <-> câmera:
+# G.711 A-law 8 kHz, quadros de 40 ms (OPTalk, 1432 vai / 1433 volta).
+IC_FRAME   = 640      # amostras de 16 kHz por quadro de 40 ms
+IC_PREBUF  = 3        # quadros juntados antes de tocar (absorve o jitter do túnel)
+IC_MAXBUF  = 12       # acima disto a conversa atrasa: descarta o mais antigo
+IC_MAX_S   = 30 * 60
+_calls: set = set()   # IPs em chamada (cam1-top e cam1-bottom são a mesma câmera)
+_talks: dict = {}     # IP -> mensagens /talk em andamento
+
+def _alaw_table():
+    a = np.arange(256) ^ 0x55
+    exp, man = (a >> 4) & 7, a & 15
+    mag = np.where(exp == 0, (man << 4) + 8, ((man << 4) + 0x108) << np.maximum(exp - 1, 0))
+    return np.where(a & 0x80, mag, -mag).astype(np.float32)
+
+_ALAW = _alaw_table()
+_ALAW_ORD = np.argsort(_ALAW)
+_ALAW_MID = (_ALAW[_ALAW_ORD][1:] + _ALAW[_ALAW_ORD][:-1]) / 2
+
+def alaw_encode(x):     # x em escala de 16 bits
+    return _ALAW_ORD[np.searchsorted(_ALAW_MID, x)].astype(np.uint8).tobytes()
+
+class VoiceChain:
+    """Filtro de voz + ganho automático, com estado entre quadros."""
+    def __init__(self, low, max_gain):
+        n = np.arange(255) - 127
+        lp = lambda f: 2 * f / 16000 * np.sinc(2 * f / 16000 * n)
+        self.h = ((lp(3500) - (lp(low) if low else 0)) * np.hamming(255)).astype(np.float32)
+        self.tail = np.zeros(254, np.float32)
+        self.gain, self.max_gain = 1.0, max_gain
+    def __call__(self, x):
+        x = np.concatenate([self.tail, x]); self.tail = x[-254:]
+        x = np.convolve(x, self.h, "valid") / 32768
+        rms, g = float(np.sqrt(np.mean(x * x))), self.gain
+        if rms > 0.004:                         # só silêncio: não mexe, senão sobe o chiado
+            want = min(max(0.14 / rms, 0.3), self.max_gain)
+            g += (want - g) * (0.5 if want < g else 0.08)
+        x = x * np.linspace(self.gain, g, len(x), dtype=np.float32); self.gain = g
+        a = np.abs(x)
+        return np.where(a > 0.7, np.sign(x) * (0.7 + 0.25 * np.tanh((a - 0.7) / 0.25)), x) * 32767
+
+class Intercom:
+    """Uma chamada: sessão DVRIP própria, para não segurar o _dvr_lock (luz etc.)."""
+    def __init__(self, ws, cam):
+        self.ws, self.client = ws, dvr(cam)
+        self.queue, self.part, self.last_rx = collections.deque(), b"", 0.0
+
+    def open(self):
+        with _dvr_lock:
+            d = self.client.__enter__()
+            d.talk_start()
+        d.s.setblocking(False)
+
+    async def _send(self, data):
+        await asyncio.wait_for(asyncio.get_running_loop().sock_sendall(self.client.s, data), 5)
+
+    async def from_client(self):
+        while True:
+            m = await self.ws.receive()
+            if m["type"] == "websocket.disconnect":
+                return
+            data = m.get("bytes")
+            if not data:
+                continue
+            self.last_rx = time.monotonic()
+            buf = self.part + data
+            size = IC_FRAME * 2
+            whole = len(buf) // size * size
+            self.queue.extend(buf[i:i + size] for i in range(0, whole, size))
+            self.part = buf[whole:]
+            if len(self.queue) > IC_MAXBUF:
+                while len(self.queue) > IC_PREBUF + 1:
+                    self.queue.popleft()
+
+    async def to_camera(self):
+        """Cadência fixa; sem voz do cliente vai silêncio, e a câmera nunca fica sem quadro."""
+        d, chain, playing = self.client, VoiceChain(200, 8.0), False
+        silence = np.zeros(IC_FRAME, np.float32)
+        due = time.monotonic() - 0.08           # dois quadros de folga na câmera
+        alive = time.monotonic()
+        while True:
+            now = time.monotonic()
+            idle = now - self.last_rx > 0.15
+            if idle:
+                self.part = b""
+            playing = bool(self.queue) and (playing or idle or len(self.queue) >= IC_PREBUF)
+            x = np.frombuffer(self.queue.popleft(), "<i2").astype(np.float32) if playing else silence
+            frame = alaw_encode(chain(x)[::2])
+            d.seq += 1
+            await self._send(_raw_pkt(d.sid, d.seq, 1432, TALK_HEAD + frame))
+            if now - alive > 10:
+                alive = now; d.seq += 1
+                await self._send(_pkt(d.sid, d.seq, 1006, {"Name": "KeepAlive",
+                                                          "SessionID": "0x%08X" % d.sid}))
+            due = max(due + 0.04, now - 0.2)
+            await asyncio.sleep(max(0, due - time.monotonic()))
+
+    async def from_camera(self):
+        loop, s, chain, buf = asyncio.get_running_loop(), self.client.s, VoiceChain(0, 4.0), b""
+        while True:
+            data = await asyncio.wait_for(loop.sock_recv(s, 65536), 10)
+            if not data:
+                raise IOError("a câmera encerrou a chamada")
+            buf += data
+            while len(buf) >= 20:
+                mid, ln = struct.unpack("<HI", buf[14:20])
+                if ln > 1_000_000:
+                    raise IOError("resposta inválida da câmera")
+                if len(buf) < 20 + ln:
+                    break
+                pl, buf = buf[20:20 + ln], buf[20 + ln:]
+                if mid != 1433 or pl[:4] != TALK_HEAD[:4]:
+                    continue
+                pcm = _ALAW[np.frombuffer(pl[8:8 + struct.unpack("<H", pl[6:8])[0]], np.uint8)]
+                if len(pcm):
+                    up = np.zeros(len(pcm) * 2, np.float32); up[::2] = pcm * 2
+                    await self.ws.send_bytes(chain(up).astype("<i2").tobytes())
+
+    async def run(self):
+        """Devolve o motivo do fim, ou None se foi o cliente que desligou."""
+        hang = asyncio.create_task(self.from_client())
+        tasks = {hang, asyncio.create_task(self.to_camera()), asyncio.create_task(self.from_camera())}
+        done, pending = await asyncio.wait(tasks, timeout=IC_MAX_S, return_when=asyncio.FIRST_COMPLETED)
+        for t in pending:
+            t.cancel()
+        res = await asyncio.gather(*tasks, return_exceptions=True)
+        if not done:
+            return 4408, "tempo máximo da chamada atingido"
+        if hang in done:
+            return None
+        err = next((r for r in res if isinstance(r, Exception)), None)
+        if isinstance(err, (WebSocketDisconnect, RuntimeError)):
+            return None                          # cliente sumiu no meio do envio
+        return 4502, (str(err) or "a câmera parou de responder")
+
+    async def close(self):
+        d = self.client
+        if not hasattr(d, "s"):
+            return
+        try:
+            d.seq += 1
+            await self._send(d.talk_pkt("Stop"))
+            await asyncio.sleep(0.1)
+            d._drain()
+        except Exception:
+            pass
+        d.__exit__()
+
+@app.websocket("/api/cameras/{cid}/intercom")
+async def intercom(ws: WebSocket, cid: str):
+    if API_KEY and not _check_auth(ws):
+        await ws.close(code=1008); return
+    await ws.accept()
+
+    async def fail(code, detail):
+        try:
+            await ws.send_json({"type": "error", "code": code, "detail": detail})
+            await ws.close(code=code)
+        except Exception:
+            pass
+    try:
+        cam = get_camera(cid)
+    except HTTPException as e:
+        return await fail(4404, e.detail)
+    if cam.get("driver") != "xiongmai" or not cam.get("talk", True):
+        return await fail(4422, "câmera sem áudio bidirecional")
+    ip = cam["ip"]
+    if ip in _calls or _talks.get(ip):
+        return await fail(4409, "a câmera já está em outra chamada")
+    _calls.add(ip)
+    t0, end = time.monotonic(), None
+    try:
+        call = Intercom(ws, cam)
+        try:
+            await asyncio.to_thread(call.open)
+            await ws.send_json({"type": "ready", "sample_rate": 16000, "channels": 1,
+                                "format": "s16le", "frame_ms": 40})
+            end = await call.run()
+        except WebSocketDisconnect:
+            pass
+        except Exception as e:
+            end = 4502, f"falha ao abrir o áudio da câmera: {getattr(e, 'detail', e)}"
+        finally:
+            await call.close()
+    finally:
+        _calls.discard(ip)
+        print(f"[interfone] {cid}: {time.monotonic() - t0:.0f}s, fim: {end or 'cliente desligou'}", flush=True)
+    if end:
+        await fail(*end)
 
 # ---- gravações: lista por arquivo (contrato antigo, usado pelo app mobile) ----
 @app.get("/api/cameras/{cid}/recordings")
