@@ -891,11 +891,11 @@ def _rec_target(cam, path):
         raise HTTPException(404, "gravação não encontrada")
     return target
 
-def _playback_video(cam, height):
+def _playback_video(cam, height, gpu=True):
     """Filtros e codificador da reprodução (recorte da metade + escala)."""
     filters = [CROP_FILTERS[cam["crop"]]] if cam.get("crop") in CROP_FILTERS else []
     filters.append(f"scale=-2:{height}")
-    if LOCAL_NVENC:
+    if gpu and LOCAL_NVENC:
         enc = ["-c:v", "h264_nvenc", "-preset", "p4", "-profile:v", "high",
                "-rc", "vbr", "-cq", "28", "-b:v", "0", "-g", "48"]
     else:
@@ -903,34 +903,93 @@ def _playback_video(cam, height):
                "-profile:v", "high", "-pix_fmt", "yuv420p", "-g", "48"]
     return ["-vf", ",".join(filters)] + enc
 
-async def ffmpeg_stream(cmd, label, cleanup=None):
+async def ffmpeg_stream(cmds, label, cleanup=None):
     """Roda o ffmpeg e devolve os bytes conforme saem, encerrando ao desconectar.
+
+    `cmds` são alternativas em ordem: a próxima só roda se a anterior não soltou
+    nada. As GTX limitam as sessões de NVENC; com várias câmeras abertas a placa
+    recusa mais uma, e a reprodução chegava vazia (200 com 0 bytes).
 
     Assíncrono de propósito: um subprocesso lido de forma bloqueante dentro do
     middleware HTTP não chega a ser iterado, e ainda prenderia uma thread por
     espectador.
     """
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    sent = 0
     try:
-        while True:
-            chunk = await proc.stdout.read(65536)
-            if not chunk:
-                break
-            sent += len(chunk)
-            yield chunk
-        if not sent:      # nada saiu: o motivo está no stderr do ffmpeg
-            err = (await proc.stderr.read())[:400].decode("latin1")
-            print(f"[ffmpeg] {label} sem saída: {err}", flush=True)
+        for cmd in cmds:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            sent = 0
+            try:
+                while True:
+                    chunk = await proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    sent += len(chunk)
+                    yield chunk
+                if sent:
+                    return
+                # nada saiu: o motivo está no stderr do ffmpeg
+                err = (await proc.stderr.read())[:400].decode("latin1")
+                print(f"[ffmpeg] {label} sem saída: {err}", flush=True)
+            finally:
+                if proc.returncode is None:
+                    try: proc.kill()
+                    except Exception: pass
+                try: await proc.wait()
+                except Exception: pass
     finally:
-        if proc.returncode is None:
-            try: proc.kill()
-            except Exception: pass
-        try: await proc.wait()
-        except Exception: pass
         if cleanup:
             cleanup()
+
+def _set_mp4_duration(head, seconds):
+    """Grava a duração (mehd) no moov de um MP4 fragmentado; None se não reconhecer."""
+    pos = 0
+    while pos + 8 <= len(head):
+        size, kind = struct.unpack(">I4s", head[pos:pos + 8])
+        if kind == b"moov":
+            break
+        if size < 8:
+            return None
+        pos += size
+    else:
+        return None
+    moov, scale, at = bytearray(head[pos:pos + size]), 0, 8
+    while at + 8 <= len(moov):
+        n, kind = struct.unpack(">I4s", moov[at:at + 8])
+        if n < 8:
+            return None
+        if kind == b"mvhd":
+            scale = struct.unpack(">I", moov[at + (28 if moov[at + 8] else 20):][:4])[0]
+        elif kind == b"mvex" and scale:
+            mehd = struct.pack(">I4sIQ", 20, b"mehd", 1 << 24, int(seconds * scale))
+            moov[at + 8:at + 8] = mehd
+            moov[at:at + 4] = struct.pack(">I", n + len(mehd))
+            moov[0:4] = struct.pack(">I", size + len(mehd))
+            return head[:pos] + bytes(moov) + head[pos + size:]
+        at += n
+    return None
+
+async def mp4_with_duration(chunks, seconds):
+    """Informa a duração no começo do stream.
+
+    O ffmpeg não a conhece ao escrever o cabeçalho num pipe. Sem ela, o player do
+    Flutter no Android lê 1 ms, dá o vídeo por encerrado e recarrega sem parar.
+    """
+    head, done = b"", False
+    try:
+        async for chunk in chunks:
+            if done:
+                yield chunk
+                continue
+            head += chunk
+            # o moof só aparece depois do moov inteiro
+            if b"moof" in head or len(head) > 1_000_000:
+                yield _set_mp4_duration(head, seconds) or head
+                head, done = b"", True
+        if head:
+            yield head
+    finally:
+        await chunks.aclose()      # sem isto o ffmpeg sobrevive ao cliente
 
 # ======================= FastAPI =======================
 app = FastAPI(title="BozoBráis", version="3.0")
@@ -1750,11 +1809,12 @@ def recording_play(cid: str, path: str, at: float = Query(0, ge=0), height: int 
     """Reproduz um arquivo específico (contrato antigo). Recorta a metade da câmera."""
     cam = get_camera(cid)
     target = _rec_target(cam, path)
-    cmd = (["ffmpeg", "-nostdin", "-loglevel", "error", "-ss", f"{at:.3f}",
-            "-fflags", "+genpts+discardcorrupt", "-i", str(target), "-map", "0:v:0", "-an"]
-           + _playback_video(cam, height)
-           + ["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"])
-    return StreamingResponse(ffmpeg_stream(cmd, f"play {cid}"), media_type="video/mp4")
+    cmds = [(["ffmpeg", "-nostdin", "-loglevel", "error", "-ss", f"{at:.3f}",
+              "-fflags", "+genpts+discardcorrupt", "-i", str(target), "-map", "0:v:0", "-an"]
+             + _playback_video(cam, height, gpu)
+             + ["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"])
+            for gpu in ((True, False) if LOCAL_NVENC else (False,))]
+    return StreamingResponse(ffmpeg_stream(cmds, f"play {cid}"), media_type="video/mp4")
 
 @app.get("/api/cameras/{cid}/recordings/thumbnail")
 def recording_thumbnail(cid: str, path: str, at: float = Query(0, ge=0)):
@@ -1825,13 +1885,15 @@ def playback(cid: str, t: float = Query(...), height: int = Query(720, ge=180, l
     # readrate: sem isto o ffmpeg despeja as próximas horas de vídeo o mais rápido
     # que a GPU aguenta. O burst inicial enche o buffer do player na hora; depois
     # segue a 3x o tempo real, que é folga de sobra para avançar sem engasgar.
-    cmd = (["ffmpeg", "-nostdin", "-loglevel", "error", "-fflags", "+genpts+discardcorrupt",
-            "-readrate", "3", "-readrate_initial_burst", "15",
-            "-f", "concat", "-safe", "0", "-i", str(pl), "-map", "0:v:0", "-an"]
-           + _playback_video(cam, height)
-           + ["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"])
-    gen = ffmpeg_stream(cmd, f"playback {cid} t={t:.0f}",
-                        cleanup=lambda: pl.unlink(missing_ok=True))
+    cmds = [(["ffmpeg", "-nostdin", "-loglevel", "error", "-fflags", "+genpts+discardcorrupt",
+              "-readrate", "3", "-readrate_initial_burst", "15",
+              "-f", "concat", "-safe", "0", "-i", str(pl), "-map", "0:v:0", "-an"]
+             + _playback_video(cam, height, gpu)
+             + ["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"])
+            for gpu in ((True, False) if LOCAL_NVENC else (False,))]
+    gen = mp4_with_duration(
+        ffmpeg_stream(cmds, f"playback {cid} t={t:.0f}", cleanup=lambda: pl.unlink(missing_ok=True)),
+        chosen[-1]["end"] - segs[idx]["start"] - offset)
     return StreamingResponse(gen, media_type="video/mp4", headers={
         "X-Playback-Start": f"{segs[idx]['start'] + offset:.3f}",
         "X-Playback-End": f"{chosen[-1]['end']:.3f}",
